@@ -215,6 +215,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }, () => toast('bypass-toast', 'Bypasses saved!'));
     });
 
+    // Snip & Solve
+    $('snip-solve-btn').addEventListener('click', () => {
+        chrome.runtime.sendMessage({ action: 'startSnipSolve' });
+        window.close();
+    });
+
     // Timer controls
     $('timer-start-btn').addEventListener('click', async () => {
         const mins = parseInt($('timer-minutes').value) || 60;

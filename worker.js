@@ -256,6 +256,11 @@ chrome.runtime.onInstalled.addListener(() => {
             contexts: ['selection']
         });
         chrome.contextMenus.create({
+            id: 'snipSolve',
+            title: 'Snip & Solve (Image / Aptitude)',
+            contexts: ['all']
+        });
+        chrome.contextMenus.create({
             id: 'separator2',
             type: 'separator',
             contexts: ['editable', 'selection']
@@ -315,6 +320,9 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
         chrome.tabs.sendMessage(tab.id, {
             action: 'solveIamneoExamly'
         });
+    }
+    if (info.menuItemId === 'snipSolve') {
+        chrome.tabs.sendMessage(tab.id, { action: 'startSnipSolve' });
     }
 
     // Handle custom paste menu item
@@ -380,16 +388,20 @@ chrome.commands.onCommand.addListener((command, tab) => {
 
     if (command === 'search') {
         chrome.scripting.executeScript({
-            target: {
-                tabId: tab.id
-            },
-            function: getSelectedText
-        }, (selection) => {
-            if (selection?.[0]?.result) {
-                runSmartSearch(selection[0].result, tab.id).finally(() => {
-                    shortcutStates[command] = false;
-                });
-            } else {
+            target: { tabId: tab.id },
+            function: inspectSelectionAndVisuals
+        }, async (results) => {
+            try {
+                const info = results?.[0]?.result;
+                if (!info || (!info.text && !info.hasVisual)) {
+                    showToast(tab.id, 'Select text or use Snip & Solve for images', true);
+                    return;
+                }
+                const img = info.hasVisual ? await captureAndCrop(tab.windowId, info.rect, info.dpr) : null;
+                await runSmartSearch(info.text || 'Solve the question shown in the image accurately.', tab.id, img);
+            } catch (err) {
+                showToast(tab.id, err.message || 'Search failed', true);
+            } finally {
                 shortcutStates[command] = false;
             }
         });
@@ -397,25 +409,25 @@ chrome.commands.onCommand.addListener((command, tab) => {
 
     if (command === 'search-mcq') {
         chrome.scripting.executeScript({
-            target: {
-                tabId: tab.id
-            },
-            function: getSelectedText
-        }, (selection) => {
-            if (selection[0] && selection[0].result) {
-                // Show spinner toast while processing
-                showSpinnerToast(tab.id, 'Analyzing question...');
-
-                queryRequest(selection[0].result, true).then(response => {
-                    handleQueryResponse(response, tab.id, true);
-                    shortcutStates[command] = false; // Reset the state after processing
-                }).catch(error => {
-                    console.error('MCQ shortcut error:', error);
-                    showToast(tab.id, 'MCQ search failed. Please try again.', true, 'An error occurred while processing your MCQ request.');
-                    shortcutStates[command] = false; // Reset the state on error
-                });
-            } else {
-                shortcutStates[command] = false; // Reset the state if no selection
+            target: { tabId: tab.id },
+            function: inspectSelectionAndVisuals
+        }, async (results) => {
+            try {
+                const info = results?.[0]?.result;
+                if (!info || (!info.text && !info.hasVisual)) {
+                    showToast(tab.id, 'Select question text or use Snip & Solve for images', true);
+                    return;
+                }
+                showSpinnerToast(tab.id, info.hasVisual ? 'Analyzing visual question...' : 'Analyzing question...');
+                const img = info.hasVisual ? await captureAndCrop(tab.windowId, info.rect, info.dpr) : null;
+                const promptText = info.text || 'Solve the question and options shown in the image.';
+                const response = await queryRequest(promptText, true, false, tab.id, img);
+                handleQueryResponse(response, tab.id, true);
+            } catch (error) {
+                console.error('MCQ shortcut error:', error);
+                showToast(tab.id, error.message || 'MCQ search failed. Please try again.', true);
+            } finally {
+                shortcutStates[command] = false;
             }
         });
     }
@@ -518,18 +530,99 @@ function isCodingPromptText(text) {
     return /input\s*format|output\s*format|constraints|sample\s*(input|output|test)|given\s+an?\s+(array|string|matrix|list|tree|graph|integer|number)|task\s+is\s+to|write\s+a\s+(program|function|code)|return\s+the/i.test(text || '');
 }
 
-async function runSmartSearch(selectionText, tabId) {
-    const isCode = isCodingPromptText(selectionText);
-    showSpinnerToast(tabId, isCode ? 'Generating clean code...' : 'Analyzing question...');
+// Inspect selected text + whether the question container holds <img>, <svg>, or <canvas>
+function inspectSelectionAndVisuals() {
+    const sel = window.getSelection();
+    const text = sel ? sel.toString().trim() : '';
+    const dpr = window.devicePixelRatio || 1;
+    const isVisibleVisual = (el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 24 && r.height > 24 && r.bottom > 0 && r.right > 0;
+    };
+
+    let container = null;
+    if (sel && sel.rangeCount > 0 && text) {
+        let node = sel.getRangeAt(0).commonAncestorContainer;
+        if (node.nodeType === 3) node = node.parentElement;
+        // Walk up to a reasonable question container (<= 85% viewport height)
+        while (node && node !== document.body) {
+            const r = node.getBoundingClientRect();
+            if (r.height > window.innerHeight * 0.85) break;
+            if (node.querySelector('img, svg, canvas')) {
+                container = node;
+                break;
+            }
+            node = node.parentElement;
+        }
+    } else {
+        const fallback = document.querySelector('[aria-labelledby="question-data"], .question-view, .problem-statement, main, article');
+        if (fallback && Array.from(fallback.querySelectorAll('img, svg, canvas')).some(isVisibleVisual)) {
+            container = fallback;
+        }
+    }
+
+    if (container) {
+        const visuals = Array.from(container.querySelectorAll('img, svg, canvas')).filter(isVisibleVisual);
+        if (visuals.length > 0) {
+            const r = container.getBoundingClientRect();
+            return {
+                text,
+                hasVisual: true,
+                dpr,
+                rect: {
+                    x: Math.max(0, r.left - 8),
+                    y: Math.max(0, r.top - 8),
+                    w: Math.min(window.innerWidth, r.width + 16),
+                    h: Math.min(window.innerHeight, r.height + 16)
+                }
+            };
+        }
+    }
+
+    return { text, hasVisual: false, dpr, rect: null };
+}
+
+// Capture visible tab silently and crop to rect * dpr using OffscreenCanvas
+async function captureAndCrop(windowId, rect, dpr = 1) {
+    const dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+    const srcBlob = await (await fetch(dataUrl)).blob();
+    const bitmap = await createImageBitmap(srcBlob);
+
+    let sx = 0, sy = 0, sw = bitmap.width, sh = bitmap.height;
+    if (rect && rect.w > 10 && rect.h > 10) {
+        sx = Math.max(0, Math.floor(rect.x * dpr));
+        sy = Math.max(0, Math.floor(rect.y * dpr));
+        sw = Math.min(bitmap.width - sx, Math.ceil(rect.w * dpr));
+        sh = Math.min(bitmap.height - sy, Math.ceil(rect.h * dpr));
+        if (sw < 16 || sh < 16) { sx = 0; sy = 0; sw = bitmap.width; sh = bitmap.height; }
+    }
+
+    const canvas = new OffscreenCanvas(sw, sh);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw, sh);
+    bitmap.close();
+
+    const outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+    const bytes = new Uint8Array(await outBlob.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+}
+
+async function runSmartSearch(selectionText, tabId, imageBase64 = null) {
+    const isCode = !imageBase64 && isCodingPromptText(selectionText);
+    showSpinnerToast(tabId, imageBase64 ? 'Analyzing visual question...' : (isCode ? 'Generating clean code...' : 'Analyzing question...'));
     const prompt = isCode
         ? `Solve this coding problem accurately.\nVerify your logic and edge cases against the sample inputs and outputs, then provide the final working solution in a single fenced code block without comments.\n\n${selectionText}`
         : selectionText;
     try {
-        let response = await queryRequest(prompt);
+        let response = await queryRequest(prompt, false, false, tabId, imageBase64);
         if (typeof response === 'string' && isCode) {
             response = cleanCodeResponse(response);
         }
-        handleQueryResponse(response, tabId, false, isCode);
+        handleQueryResponse(response, tabId, !!imageBase64, isCode);
     } catch (error) {
         console.error('Search error:', error);
         showToast(tabId, 'Search failed. Please try again.', true, 'An error occurred while processing your search request.');
@@ -628,7 +721,7 @@ function handleQueryResponseForIamNeoExamly(response, tabId, isMCQ = false, isHa
 // Returns either:
 // - String: successful response text
 // - Object: { error: string, errorType: string, detailedInfo: string }
-async function queryRequest(text, isMCQ = false, isMultipleChoice = false, tabId = null) {
+async function queryRequest(text, isMCQ = false, isMultipleChoice = false, tabId = null, imageBase64 = null) {
     // Check if a request is already in progress
     if (!canMakeRequest()) {
         console.log('[Request Block] Request blocked - another request is in progress');
@@ -647,7 +740,7 @@ async function queryRequest(text, isMCQ = false, isMultipleChoice = false, tabId
         const customAPIConfig = await getCustomAPIConfig();
 
         if (customAPIConfig.useCustomAPI && customAPIConfig.apiKey) {
-            const result = await queryCustomAPI(text, isMCQ, isMultipleChoice, customAPIConfig);
+            const result = await queryCustomAPI(text, isMCQ, isMultipleChoice, customAPIConfig, imageBase64);
             unblockRequests();
             return result;
         }
@@ -868,9 +961,17 @@ async function getCustomAPIConfig() {
     });
 }
 
-// Function to query custom AI API
-async function queryCustomAPI(text, isMCQ, isMultipleChoice, config) {
+// Function to query custom AI API (supports text + optional base64 JPEG image for Vision)
+async function queryCustomAPI(text, isMCQ, isMultipleChoice, config, imageBase64 = null) {
     const { aiProvider, customEndpoint, apiKey, modelName, systemPrompt, translateQuestion, showConfidence } = config;
+
+    if (imageBase64 && aiProvider === 'deepseek') {
+        return {
+            error: 'Selected provider (DeepSeek) does not support images',
+            errorType: 'config',
+            detailedInfo: 'Switch AI Provider to Google Gemini, OpenAI, or Claude in Settings to solve image/graphical questions.'
+        };
+    }
 
     // Construct the prompt based on query type
     let prompt = text;
@@ -878,6 +979,10 @@ async function queryCustomAPI(text, isMCQ, isMultipleChoice, config) {
     // Only prepend translation instruction when text actually contains non-ASCII characters
     if (translateQuestion && /[^\x00-\x7F]/.test(prompt)) {
         prompt = `If the following question is not in English, translate it to English first, then answer.\n\n${prompt}`;
+    }
+
+    if (imageBase64) {
+        prompt += "\nVISUAL ANALYSIS RULES:\n- Examine the image carefully: read all axis labels/values on charts, clock hands/angles, mirror/rotation quadrants, or enumerate sub-shapes/triangles systematically in Reason: before choosing.\n- If options A/B/C/D or 1/2/3/4 appear in the image, pick the exact matching option.";
     }
 
     if (isMCQ) {
@@ -898,11 +1003,17 @@ async function queryCustomAPI(text, isMCQ, isMultipleChoice, config) {
     try {
         let apiUrl, requestBody, headers;
 
-        // Build messages array with optional system prompt
+        // Build messages array with optional system prompt & Vision image payload
         const buildMessages = (userContent) => {
             const msgs = [];
             if (systemPrompt) msgs.push({ role: 'system', content: systemPrompt });
-            msgs.push({ role: 'user', content: userContent });
+            const content = imageBase64
+                ? [
+                    { type: 'text', text: userContent },
+                    { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imageBase64}`, detail: 'high' } }
+                ]
+                : userContent;
+            msgs.push({ role: 'user', content });
             return msgs;
         };
 
@@ -925,13 +1036,22 @@ async function queryCustomAPI(text, isMCQ, isMultipleChoice, config) {
                 headers = {
                     'Content-Type': 'application/json',
                     'x-api-key': apiKey,
-                    'anthropic-version': '2023-06-01'
+                    'anthropic-version': '2023-06-01',
+                    'anthropic-dangerous-direct-browser-access': 'true'
                 };
                 requestBody = {
                     model: modelName || 'claude-3-5-sonnet-20241022',
                     max_tokens: 4096,
                     ...(systemPrompt ? { system: systemPrompt } : {}),
-                    messages: [{ role: 'user', content: prompt }]
+                    messages: [{
+                        role: 'user',
+                        content: imageBase64
+                            ? [
+                                { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imageBase64 } },
+                                { type: 'text', text: prompt }
+                            ]
+                            : prompt
+                    }]
                 };
                 break;
 
@@ -952,9 +1072,13 @@ async function queryCustomAPI(text, isMCQ, isMultipleChoice, config) {
                 headers = {
                     'Content-Type': 'application/json'
                 };
+                const googleParts = [{ text: prompt }];
+                if (imageBase64) {
+                    googleParts.push({ inlineData: { mimeType: 'image/jpeg', data: imageBase64 } });
+                }
                 requestBody = {
                     ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
-                    contents: [{ parts: [{ text: prompt }] }]
+                    contents: [{ parts: googleParts }]
                 };
                 break;
 
@@ -2108,6 +2232,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 showMCQToast(tabs[0].id, "B. 2,029,272\nConfidence: 98%\nReason: 2056 × (1000 − 13) = 2,056,000 − 26,728 = 2,029,272.");
             }
         });
+    }
+    if (message.action === 'startSnipSolve') {
+        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+            if (tabs[0]?.id) {
+                chrome.tabs.sendMessage(tabs[0].id, { action: 'startSnipSolve' }, () => {
+                    chrome.runtime.lastError;
+                });
+            }
+        });
+    }
+    if (message.action === 'solveSnippedRegion' && sender.tab) {
+        (async () => {
+            const tabId = sender.tab.id;
+            try {
+                const img = await captureAndCrop(sender.tab.windowId, message.rect, message.dpr || 1);
+                showSpinnerToast(tabId, 'Analyzing snipped question...');
+                const prompt = 'Solve the question shown in this image. If it has multiple-choice options (A/B/C/D or 1/2/3/4), return the exact option; otherwise return the direct final answer.';
+                const response = await queryRequest(prompt, true, false, tabId, img);
+                handleQueryResponse(response, tabId, true);
+            } catch (err) {
+                console.error('Snip solve error:', err);
+                showToast(tabId, err.message || 'Snip & Solve failed', true);
+            }
+        })();
     }
 });
 

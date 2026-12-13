@@ -1709,5 +1709,99 @@ window.addEventListener('NEOPASS_REQUEST_CODE_TYPED', function(event) {
             sendResponse({ ok: true });
             return true;
         }
+        if (msg.action === 'startSnipSolve') {
+            startSnipOverlay();
+            sendResponse({ ok: true });
+            return true;
+        }
     });
+
+    function startSnipOverlay() {
+        const prev = document.getElementById('neo-snip-overlay');
+        if (prev) prev.remove();
+
+        const overlay = document.createElement('div');
+        overlay.id = 'neo-snip-overlay';
+        Object.assign(overlay.style, {
+            position: 'fixed',
+            inset: '0',
+            zIndex: '2147483647',
+            background: 'rgba(15, 23, 42, 0.25)',
+            cursor: 'crosshair',
+            userSelect: 'none'
+        });
+
+        const box = document.createElement('div');
+        Object.assign(box.style, {
+            position: 'fixed',
+            border: '2px solid #2563eb',
+            background: 'rgba(37, 99, 235, 0.12)',
+            borderRadius: '4px',
+            display: 'none',
+            pointerEvents: 'none'
+        });
+
+        const hint = document.createElement('div');
+        hint.textContent = 'Drag over the question/diagram · Esc to cancel';
+        Object.assign(hint.style, {
+            position: 'fixed',
+            top: '14px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: '#ffffff',
+            color: '#0f172a',
+            border: '1px solid #e2e8f0',
+            padding: '6px 12px',
+            borderRadius: '20px',
+            fontSize: '12px',
+            fontWeight: '600',
+            fontFamily: 'system-ui, sans-serif',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.12)',
+            pointerEvents: 'none'
+        });
+
+        overlay.appendChild(box);
+        overlay.appendChild(hint);
+        document.body.appendChild(overlay);
+
+        let sx = 0, sy = 0, dragging = false;
+        const cleanup = () => {
+            document.removeEventListener('keydown', onKey);
+            overlay.remove();
+        };
+        const onKey = (e) => { if (e.key === 'Escape') cleanup(); };
+        document.addEventListener('keydown', onKey);
+
+        overlay.addEventListener('mousedown', (e) => {
+            dragging = true;
+            sx = e.clientX; sy = e.clientY;
+            Object.assign(box.style, { left: sx + 'px', top: sy + 'px', width: '0px', height: '0px', display: 'block' });
+        });
+
+        overlay.addEventListener('mousemove', (e) => {
+            if (!dragging) return;
+            const x = Math.min(sx, e.clientX), y = Math.min(sy, e.clientY);
+            const w = Math.abs(e.clientX - sx), h = Math.abs(e.clientY - sy);
+            Object.assign(box.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
+        });
+
+        overlay.addEventListener('mouseup', (e) => {
+            if (!dragging) return;
+            dragging = false;
+            const rect = {
+                x: Math.min(sx, e.clientX),
+                y: Math.min(sy, e.clientY),
+                w: Math.abs(e.clientX - sx),
+                h: Math.abs(e.clientY - sy)
+            };
+            const dpr = window.devicePixelRatio || 1;
+            cleanup();
+            if (rect.w >= 12 && rect.h >= 12) {
+                // Wait 2 frames so overlay is completely gone before captureVisibleTab()
+                requestAnimationFrame(() => setTimeout(() => {
+                    chrome.runtime.sendMessage({ action: 'solveSnippedRegion', rect, dpr });
+                }, 40));
+            }
+        });
+    }
 })();
